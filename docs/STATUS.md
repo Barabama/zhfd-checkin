@@ -1,6 +1,6 @@
 # 当前状态（唯一事实源）
 
-- 最后核对：2026-11-24（Asia/Shanghai）
+- 最后核对：2026-12-11（Asia/Shanghai）
 - 仓库：`https://github.com/Barabama/zhfd-checkin`
 - 本文件是**当前状态的唯一事实源**。其他文档只描述稳定知识；状态数字以这里为准。
 
@@ -10,9 +10,11 @@
 |---|---|
 | 默认分支 | `master` |
 | master HEAD | 以 `git rev-parse master` 为准 |
-| Cargo 版本 | `0.3.8` |
-| 最近核实的 GitHub Release | `v0.3.7` |
-| 最近核实的 Release 资产 | `zhfd-checkin-windows-x64-v0.3.7-57d658c9dfd7.zip` |
+| Cargo 版本 | `0.3.9` |
+| 最近核实的 GitHub Release | `v0.3.8` |
+| 最近核实的 Release 资产 | `zhfd-checkin-windows-x64-v0.3.8-ce1211b5344f.zip` |
+
+> `v0.3.9` 增加实例配置管理，展示正式运行的目标实例，并改善窄窗口下的依赖路径和日志布局。发布进度与资产见 [GitHub Releases](https://github.com/Barabama/zhfd-checkin/releases)。
 
 > `v0.3.8` 改善模拟器实例与屏幕预设表格的可读性；新版资产以 GitHub Releases 为准。
 
@@ -38,7 +40,8 @@
 | `v0.3.5` | `c60918c` |
 | `v0.3.6` | `d787451` |
 | `v0.3.7` | `57d658c` |
-| `v0.3.8` | 以 `git rev-list -n1 v0.3.8` 为准 |
+| `v0.3.8` | `ce1211b` |
+| `v0.3.9` | 以 `git rev-list -n1 v0.3.9` 为准 |
 
 > 2026-10-18 重写过 git 历史以移除 fixture PII。重写前的 SHA（例如 `e135369`、`9a66664`、`c4b3bc4`）在本地已不可解析；历史文档中的这些 SHA 只应标注为 pre-rewrite 引用。
 
@@ -47,7 +50,7 @@
 ```text
 cargo fmt --all -- --check                     ✅
 cargo clippy --all-targets --all-features -D warnings  ✅
-cargo test --lib                               ✅ 218 passed（含固定尺寸 GUI 用户场景）
+cargo test --lib                               ✅ 235 passed（含实例管理与固定尺寸 GUI 用户场景）
 cargo build --release --bins                   ✅
 ```
 
@@ -63,8 +66,9 @@ cargo build --release --bins                   ✅
 | 登录页一键登录（默认关闭） | 是 | 是（153 tests） | 未运行（分支） | 是（2026-10-21 00:23，index 0，900x1600@320；00:58 在 720x1280@320 dry-run 验证预设适配） | **否** |
 | Windows 计划任务 | 是 | 字符串级 | 是 | 是（21:54/22:12 触发） | 部分 |
 | GUI Setup/Repair/迁移 | 是 | 状态机单元测试 | 构建通过 | 未做 GUI 黑盒 | **否** |
-| GUI 新手文案与中文 / English 双语 | 是 | 是（216 tests，含固定尺寸 GUI 用户场景） | v0.3.6 CI 成功 | 未做 GUI 黑盒 | **否** |
-| 设备就绪分阶段等待（ADR-0006） | 是 | 是（216 tests） | v0.3.6 CI 成功 | 是（2026-10-29 干跑：启动中实例自动拉起 `device_ready_ms≈24s`；三实例 `--all-instances` 串行成功；`instance_not_running`/`instance_not_listed` 错误码与退出码 2/5 现场复现） | **否** |
+| GUI 新手文案与中文 / English 双语 | 是 | 是（含固定尺寸 GUI 用户场景） | v0.3.8 CI 成功 | 用户确认本次界面 | **否** |
+| 设备就绪分阶段等待（ADR-0006） | 是 | 是 | v0.3.8 CI 成功 | 是（2026-10-29 干跑：启动中实例自动拉起 `device_ready_ms≈24s`；三实例 `--all-instances` 串行成功；`instance_not_running`/`instance_not_listed` 错误码与退出码 2/5 现场复现） | **否** |
+| 实例发现与运行范围管理 | 是 | 是 | 见功能分支 CI | 用户确认本次界面 | **否** |
 
 说明：2026-10-18 的三实例 live 证据来自 `0.3.1-90d086a+dirty` 构建（包含 v0.3.2 的修复但当时未提交），不是 `v0.3.2` tag 产物。它可以证明行为，不能替代对 tag 构建的独立验收。
 

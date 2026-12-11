@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use chrono::Local;
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -625,6 +626,41 @@ pub fn latest_result(root: &Path) -> Result<Option<(PathBuf, RunResult)>> {
     Ok(None)
 }
 
+/// Latest readable run result for each instance index.
+///
+/// A corrupt `result.json` is skipped so one damaged run cannot hide every
+/// other instance's latest status.
+pub fn latest_results_by_instance(root: &Path) -> Result<HashMap<u32, RunResult>> {
+    let logs = root.join("logs");
+    let mut results = HashMap::new();
+    if !logs.is_dir() {
+        return Ok(results);
+    }
+    let mut dirs: Vec<_> = fs::read_dir(&logs)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    for dir in dirs {
+        let result_path = dir.join("result.json");
+        if !result_path.is_file() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&result_path) else {
+            continue;
+        };
+        let Ok(result) = serde_json::from_str::<RunResult>(&text) else {
+            continue;
+        };
+        let Some(index) = result.instance_index else {
+            continue;
+        };
+        results.entry(index).or_insert(result);
+    }
+    Ok(results)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,6 +885,51 @@ mod tests {
         assert!(dir.ends_with("2026-01-02_000000"));
         assert_eq!(loaded.error.as_deref(), Some("location_timeout"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn latest_results_by_instance_skip_corrupt_runs_and_pick_newest_per_instance() {
+        let root = std::env::temp_dir().join(format!(
+            "zhfd-logger-instances-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let old = root.join("logs/2026-01-01_000000");
+        let newer = root.join("logs/2026-01-02_000000");
+        let corrupt = root.join("logs/2026-01-03_000000");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&newer).unwrap();
+        fs::create_dir_all(&corrupt).unwrap();
+        let result = |index: u32, status: &str| {
+            serde_json::json!({
+                "schema_version": 3,
+                "run_id": format!("run-{index}-{status}"),
+                "started_at": "",
+                "mode": "dry-run",
+                "status": status,
+                "instance_index": index,
+                "serial": "127.0.0.1:5555",
+                "profile_id": null,
+                "state_history": [],
+                "clicked": false,
+                "success": false,
+                "dry_run_ready": false,
+                "error": null
+            })
+            .to_string()
+        };
+        fs::write(old.join("result.json"), result(1, "failed")).unwrap();
+        fs::write(newer.join("result.json"), result(1, "success")).unwrap();
+        fs::write(corrupt.join("result.json"), "{not json").unwrap();
+
+        let latest = latest_results_by_instance(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[&1].status.as_deref(), Some("success"));
     }
 
     #[test]

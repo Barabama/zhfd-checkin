@@ -156,9 +156,19 @@ keys! {
         "1) Start LDPlayer　2) Open the app and sign in　3) Come back here and click “Run dry run”"
     ),
     HomeAllInstances => (
-        "依次对全部已发现实例运行试运行",
-        "Run a dry run on every discovered instance, one after another"
+        "依次运行全部已启用实例（{} 个）",
+        "Run every enabled instance in order ({} total)"
     ),
+    HomeEnabledInstances => ("已启用 {} 个实例。", "{} enabled instances."),
+    HomeNoEnabledInstances => (
+        "还没有实例加入运行。请先到“模拟器实例”启用至少一个实例。",
+        "No instance is in the run scope yet. Enable at least one in Emulator instances."
+    ),
+    HomeLegacyInstances => (
+        "当前仍在使用旧版单实例配置，只启用了编号 {}。其他已发现实例需要先加入运行。",
+        "The legacy single-instance config is active; only instance {} is enabled. Add other discovered instances to the run scope first."
+    ),
+    HomeOpenInstances => ("打开实例管理", "Open instance management"),
     HomeCurrentInstance => ("当前实例", "Instance"),
     HomeNotSelected => ("未选择", "Not selected"),
     HomeButtonDiagnostics => ("环境诊断", "Environment check"),
@@ -427,8 +437,8 @@ keys! {
         "Unconfirmed pages, conflicting evidence, location timeouts, and damaged configs are covered under “Advanced”."
     ),
     QuickAdvancedInstances => (
-        "多实例：确认单实例试运行正常后，再勾选“全部已发现实例”；每个实例单独记录结果，一个失败不会抹掉其他结果。",
-        "Multiple instances: after one instance works, enable “all discovered instances”. Each instance records its own result; one failure does not erase the others."
+        "多实例：先在“模拟器实例”启用要运行的实例，再勾选“全部已启用实例”；每个实例单独记录结果，一个失败不会抹掉其他结果。",
+        "Multiple instances: enable the instances you want in Emulator instances, then select every enabled instance. Each instance records its own result; one failure does not erase the others."
     ),
     QuickAdvancedTasks => (
         "计划任务：建议保持试运行。不要把正式运行设为无人值守任务。",
@@ -706,9 +716,9 @@ keys! {
     LiveScopeAll => ("全部已启用实例", "All enabled instances"),
     LiveScopeOne => ("当前选择的实例", "The selected instance"),
     LiveScope => ("范围：{}", "Scope: {}"),
+    LiveTargets => ("目标实例：", "Target instances:"),
     LiveConfigPath => ("配置文件：{}", "Config file: {}"),
     LiveDataRoot => ("数据目录：{}", "Data folder: {}"),
-    LiveInstanceIndex => ("实例编号：{}", "Instance index: {}"),
     LiveWarning => (
         "将执行真实签到点击。普通签到仍会检查已标定的屏幕预设、签到时间窗口、前台 App、连续就绪状态和点击前二次确认；外勤签到还要求在配置文件中显式开启外勤授权，并使用外勤页面自己的按钮。程序不会把外勤降级为普通签到。",
         "This performs a real check-in tap. Ordinary check-in still requires a calibrated screen preset, the check-in window, the foreground app, stable readiness, and a second confirmation before tapping. Field work additionally requires the field-work permission in the config file and uses its own button. Field work is never downgraded to an ordinary check-in."
@@ -791,12 +801,63 @@ keys! {
     InstRefresh => ("刷新实例列表", "Refresh instance list"),
     InstColIndex => ("编号", "Index"),
     InstColName => ("名称", "Name"),
-    InstColRunning => ("运行中", "Running"),
+    InstColRunning => ("设备状态", "Device state"),
     InstColSerial => ("ADB 地址", "ADB address"),
-    InstColPort => ("参考端口", "Reported port"),
+    InstColPort => ("雷电参考端口", "LDPlayer port"),
     InstColGeometry => ("尺寸/DPI", "Size / DPI"),
     InstColProfile => ("屏幕预设", "Screen preset"),
-    InstColEnabled => ("已启用", "Enabled"),
+    InstColEnabled => ("配置状态", "Config status"),
+    InstColLatestResult => ("最近结果", "Latest result"),
+    InstColAction => ("操作", "Actions"),
+    InstDeviceRunning => ("运行中", "Running"),
+    InstDeviceStopped => ("未运行", "Stopped"),
+    InstDeviceNotFound => ("未发现", "Not found"),
+    InstConfigEnabled => ("已启用", "Enabled"),
+    InstConfigDisabled => ("已停用", "Disabled"),
+    InstConfigUnconfigured => ("未配置", "Not configured"),
+    InstNoResult => ("无记录", "No run yet"),
+    InstCountSummary => (
+        "发现 {} 个实例；已启用 {} 个。",
+        "{} instances discovered; {} enabled."
+    ),
+    InstLegacyBanner => (
+        "当前使用旧版单实例配置。已发现的其他实例不会自动加入运行范围。",
+        "The legacy single-instance config is active. Other discovered instances are not added to the run scope automatically."
+    ),
+    InstLegacySuffix => ("（旧版默认）", " (legacy default)"),
+    InstActionAdd => ("加入运行", "Add to run"),
+    InstActionEnable => ("启用", "Enable"),
+    InstActionDisable => ("停用", "Disable"),
+    InstActionEdit => ("编辑", "Edit"),
+    InstActionRemove => ("移出配置", "Remove from config"),
+    InstImportOpen => ("导入发现实例", "Import discovered instances"),
+    InstImportTitle => ("导入发现实例", "Import discovered instances"),
+    InstImportHint => (
+        "选择要加入运行范围的实例。导入前请确认编号、名称和设备状态。",
+        "Select the instances to add to the run scope. Check each index, name, and device state before importing."
+    ),
+    InstImportConfirm => ("导入所选实例", "Import selected"),
+    InstImportEmpty => ("没有可导入的未配置实例。", "No unconfigured instances to import."),
+    InstImportNoneSelected => ("请至少选择一个实例。", "Select at least one instance."),
+    InstSaved => ("实例配置已保存。", "Instance config saved."),
+    InstImportSaved => ("已加入所选实例。", "Selected instances were added."),
+    InstEditTitle => ("编辑实例配置：编号 {}", "Edit instance config: index {}"),
+    InstEditName => ("显示名称", "Display name"),
+    InstEditSerial => (
+        "ADB 地址（留空按编号推导）",
+        "ADB address (leave blank to derive from index)"
+    ),
+    InstEditSave => ("保存实例", "Save instance"),
+    InstEditCancel => ("取消", "Cancel"),
+    InstRemoveConfirm => (
+        "将从配置中移除实例 {}。之后可重新从发现列表加入。确认继续？",
+        "Instance {} will be removed from the config. You can add it again from the discovered list later. Continue?"
+    ),
+    InstRemoveLastBlocked => (
+        "配置中至少需要保留一个实例。若不想运行它，请使用“停用”。",
+        "At least one instance must remain in the config. Use Disable if you do not want to run it."
+    ),
+    InstRemoved => ("已从配置中移除实例。", "Instance removed from the config."),
     InstPortHover => (
         "这是 ldconsole 自己报告的参考字段，不是程序连接设备用的 ADB 地址。",
         "This is LDPlayer's own reference field, not the ADB address the program connects to."

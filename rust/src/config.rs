@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     env, fs,
     io::Write,
     path::{Path, PathBuf},
@@ -115,6 +116,27 @@ pub struct EmulatorInstanceConfig {
 }
 
 impl EmulatorConfig {
+    /// Explicit instances, including disabled entries, for management views.
+    ///
+    /// A legacy config without `[[emulator.instances]]` still resolves to the
+    /// synthetic default instance; callers can detect that case with
+    /// [`Self::uses_legacy_instance`].
+    pub fn configured_instances_all(&self) -> Vec<EmulatorInstanceConfig> {
+        if self.instances.is_empty() {
+            return vec![EmulatorInstanceConfig {
+                name: "default".into(),
+                instance_index: self.instance_index,
+                serial: self.serial.clone(),
+                enabled: true,
+            }];
+        }
+        self.instances.clone()
+    }
+
+    pub fn uses_legacy_instance(&self) -> bool {
+        self.instances.is_empty()
+    }
+
     pub fn effective_instances(&self) -> Vec<EmulatorInstanceConfig> {
         if self.instances.is_empty() {
             return vec![EmulatorInstanceConfig {
@@ -285,6 +307,20 @@ impl Config {
             || self.runtime.stable_frames == 0
         {
             anyhow::bail!("runtime 的轮询/超时/stable_frames 必须大于 0");
+        }
+        let mut indexes = HashSet::new();
+        let mut serials = HashSet::new();
+        for instance in &self.emulator.instances {
+            if !indexes.insert(instance.instance_index) {
+                anyhow::bail!(
+                    "emulator.instances 中实例编号重复: {}",
+                    instance.instance_index
+                );
+            }
+            let serial = instance.serial.trim();
+            if !serial.is_empty() && !serials.insert(serial.to_string()) {
+                anyhow::bail!("emulator.instances 中 ADB 地址重复: {serial}");
+            }
         }
         Ok(())
     }
@@ -1155,6 +1191,117 @@ mod tests {
         let instances = config.emulator.effective_instances();
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].name, "one");
+    }
+
+    #[test]
+    fn configured_instances_all_keeps_disabled_entries_for_management() {
+        let mut config = Config::default();
+        config.emulator.instances = vec![
+            EmulatorInstanceConfig {
+                name: "one".into(),
+                instance_index: 0,
+                serial: "".into(),
+                enabled: true,
+            },
+            EmulatorInstanceConfig {
+                name: "two".into(),
+                instance_index: 1,
+                serial: "127.0.0.1:5557".into(),
+                enabled: false,
+            },
+        ];
+        assert!(!config.emulator.uses_legacy_instance());
+        assert_eq!(config.emulator.configured_instances_all().len(), 2);
+        assert_eq!(config.emulator.effective_instances().len(), 1);
+    }
+
+    #[test]
+    fn legacy_instance_is_visible_to_management_and_effective_scope() {
+        let config = Config::default();
+        assert!(config.emulator.uses_legacy_instance());
+        let all = config.emulator.configured_instances_all();
+        let effective = config.emulator.effective_instances();
+        assert_eq!(all.len(), 1);
+        assert_eq!(effective.len(), 1);
+        assert_eq!(all[0].instance_index, effective[0].instance_index);
+        assert_eq!(all[0].name, "default");
+    }
+
+    #[test]
+    fn duplicate_instance_indexes_and_serials_are_rejected() {
+        let mut config = Config::default();
+        config.emulator.instances = vec![
+            EmulatorInstanceConfig {
+                name: "one".into(),
+                instance_index: 1,
+                serial: "127.0.0.1:5557".into(),
+                enabled: true,
+            },
+            EmulatorInstanceConfig {
+                name: "two".into(),
+                instance_index: 1,
+                serial: "127.0.0.1:5559".into(),
+                enabled: true,
+            },
+        ];
+        assert!(config.validate().is_err());
+
+        config.emulator.instances[1].instance_index = 2;
+        config.emulator.instances[1].serial = "127.0.0.1:5557".into();
+        assert!(config.validate().is_err());
+
+        config.emulator.instances[1].serial = "127.0.0.1:5559".into();
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn instance_management_changes_survive_reload() {
+        let root = std::env::temp_dir().join(format!(
+            "zhfd-config-instances-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        let mut store = ConfigStore {
+            root: root.clone(),
+            path: path.clone(),
+            config: Config::default(),
+            origin: ConfigOrigin::Explicit,
+            created_default: false,
+            recovery_error: None,
+        };
+        let mut candidate = store.config.clone();
+        candidate.emulator.instances = vec![
+            EmulatorInstanceConfig {
+                name: "one".into(),
+                instance_index: 1,
+                serial: String::new(),
+                enabled: true,
+            },
+            EmulatorInstanceConfig {
+                name: "two".into(),
+                instance_index: 2,
+                serial: "127.0.0.1:6001".into(),
+                enabled: false,
+            },
+        ];
+        store.save_candidate(candidate).unwrap();
+        drop(store);
+
+        let reloaded = ConfigStore::load_with_config_path(Some(&path)).unwrap();
+        assert!(!reloaded.config.emulator.uses_legacy_instance());
+        assert_eq!(reloaded.config.emulator.configured_instances_all().len(), 2);
+        assert_eq!(reloaded.config.emulator.effective_instances().len(), 1);
+        assert_eq!(
+            reloaded.config.emulator.instances[1].serial,
+            "127.0.0.1:6001"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

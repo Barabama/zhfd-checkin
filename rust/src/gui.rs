@@ -5,9 +5,9 @@ use crate::config::ConfigStore;
 use crate::domain::RunResult;
 use crate::ui_text::{self, Key, Lang, t};
 use crate::{
-    analyze_image_file, dependency_diagnostics, diagnose, dump_ui_hierarchy, inspect_apk_metadata,
-    install_apk, installed_app_version, list_instance_summaries, run, runtime_with_target,
-    sync_profile, task_command, validate_dependency_selection,
+    InstanceConfigState, analyze_image_file, dependency_diagnostics, diagnose, dump_ui_hierarchy,
+    inspect_apk_metadata, install_apk, installed_app_version, list_instance_summaries, run,
+    runtime_with_target, sync_profile, task_command, validate_dependency_selection,
 };
 use crate::{config, logger, profile};
 use eframe::egui;
@@ -82,6 +82,10 @@ struct GuiApp {
     task_all_instances: bool,
     run_all_instances: bool,
     instance_summaries: Vec<crate::InstanceSummary>,
+    instance_edit: Option<InstanceEditDraft>,
+    confirm_remove_instance: Option<u32>,
+    instance_import_open: bool,
+    instance_import_selection: Vec<u32>,
     selected_instance_index: u32,
     /// Setup/Repair is the page shown while the configuration is missing or
     /// damaged; `setup_error` carries the load error text when there is one.
@@ -112,6 +116,27 @@ enum JobKind {
     AppVersion,
 }
 
+#[derive(Clone, Debug)]
+struct InstanceEditDraft {
+    index: u32,
+    name: String,
+    serial: String,
+}
+
+#[derive(Clone, Copy)]
+enum InstanceAction {
+    Add(u32),
+    SetEnabled(u32, bool),
+    Edit(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiveRunTarget {
+    index: u32,
+    name: String,
+    serial: String,
+}
+
 /// What the user reviewed when the live confirmation dialog opened.
 ///
 /// Confirming must run exactly this target. Store/config switches, reset to
@@ -121,8 +146,8 @@ enum JobKind {
 struct LiveRunIntent {
     config_path: std::path::PathBuf,
     data_root: std::path::PathBuf,
-    instance_index: u32,
     all_instances: bool,
+    targets: Vec<LiveRunTarget>,
 }
 
 /// Whether the workspace must stay behind Setup/Repair.
@@ -176,7 +201,7 @@ impl GuiApp {
             .effective_instances()
             .first()
             .map(|instance| instance.instance_index)
-            .unwrap_or(store.config.emulator.instance_index);
+            .unwrap_or(0);
         // A missing dependency path or a created-default config means the user
         // has not finished first-run setup yet, so open on the Setup page.
         let setup_required = startup_error.is_some() || requires_setup(&store);
@@ -224,6 +249,10 @@ impl GuiApp {
             task_all_instances: false,
             run_all_instances: false,
             instance_summaries: Vec::new(),
+            instance_edit: None,
+            confirm_remove_instance: None,
+            instance_import_open: false,
+            instance_import_selection: Vec::new(),
             selected_instance_index,
             setup_required,
             setup_ldconsole,
@@ -323,11 +352,35 @@ impl GuiApp {
 
     /// Snapshot the live target the user is about to review.
     fn live_intent(&self) -> LiveRunIntent {
+        let targets = self
+            .store
+            .config
+            .emulator
+            .effective_instances()
+            .into_iter()
+            .filter(|instance| {
+                self.run_all_instances || instance.instance_index == self.selected_instance_index
+            })
+            .map(|instance| LiveRunTarget {
+                index: instance.instance_index,
+                name: if instance.name.trim().is_empty() {
+                    format!("实例 {}", instance.instance_index)
+                } else {
+                    instance.name
+                },
+                serial: if instance.serial.trim().is_empty() {
+                    crate::ldplayer::LdPlayer::tcp_serial_for_index(instance.instance_index)
+                        .unwrap_or_default()
+                } else {
+                    instance.serial
+                },
+            })
+            .collect();
         LiveRunIntent {
             config_path: self.store.path.clone(),
             data_root: self.store.root.clone(),
-            instance_index: self.selected_instance_index,
             all_instances: self.run_all_instances,
+            targets,
         }
     }
 
@@ -348,7 +401,7 @@ impl GuiApp {
             .effective_instances()
             .first()
             .map(|instance| instance.instance_index)
-            .unwrap_or(store.config.emulator.instance_index);
+            .unwrap_or(0);
         self.setup_required = requires_setup(&store);
         self.store = store;
         self.setup_error = None;
@@ -380,6 +433,230 @@ impl GuiApp {
                 )
             })
             .collect()
+    }
+
+    fn reconcile_selected_instance(&mut self) {
+        let enabled = self.store.config.emulator.effective_instances();
+        if enabled.is_empty() {
+            self.run_all_instances = false;
+            self.selected_instance_index = 0;
+            return;
+        }
+        if !enabled
+            .iter()
+            .any(|instance| instance.instance_index == self.selected_instance_index)
+        {
+            self.selected_instance_index = enabled[0].instance_index;
+        }
+    }
+
+    fn refresh_instance_summaries(&mut self) -> anyhow::Result<()> {
+        self.instance_summaries = list_instance_summaries(&self.store)?;
+        self.reconcile_selected_instance();
+        Ok(())
+    }
+
+    fn refresh_instance_latest_results(&mut self) {
+        let latest = logger::latest_results_by_instance(&self.store.root).unwrap_or_default();
+        for summary in &mut self.instance_summaries {
+            summary.latest_result = latest.get(&summary.index).cloned();
+        }
+    }
+
+    fn sync_instance_config_state(&mut self) {
+        let configured = self.store.config.emulator.configured_instances_all();
+        let legacy = self.store.config.emulator.uses_legacy_instance();
+        self.instance_summaries.retain(|summary| {
+            summary.discovered
+                || configured
+                    .iter()
+                    .any(|instance| instance.instance_index == summary.index)
+        });
+        for summary in &mut self.instance_summaries {
+            let configured = configured
+                .iter()
+                .find(|instance| instance.instance_index == summary.index);
+            summary.config_state = match configured {
+                None => InstanceConfigState::Unconfigured,
+                Some(instance) if instance.enabled => InstanceConfigState::Enabled,
+                Some(_) => InstanceConfigState::Disabled,
+            };
+            summary.legacy_default = legacy && configured.is_some();
+            if let Some(instance) = configured {
+                if !instance.name.trim().is_empty() {
+                    summary.name = instance.name.clone();
+                }
+                summary.serial = if instance.serial.trim().is_empty() {
+                    crate::ldplayer::LdPlayer::tcp_serial_for_index(summary.index)
+                        .unwrap_or_default()
+                } else {
+                    instance.serial.clone()
+                };
+            }
+        }
+    }
+
+    fn materialized_instance_candidate(&self) -> config::Config {
+        let mut candidate = self.store.config.clone();
+        if candidate.emulator.instances.is_empty() {
+            candidate.emulator.instances = candidate.emulator.effective_instances();
+        }
+        candidate
+    }
+
+    fn persist_instance_candidate(&mut self, candidate: config::Config, success_key: Key) -> bool {
+        let lang = self.lang();
+        match self.store.save_candidate(candidate) {
+            Ok(()) => {
+                self.instance_edit = None;
+                self.reconcile_selected_instance();
+                self.sync_instance_config_state();
+                self.status = t(lang, success_key).into();
+                true
+            }
+            Err(error) => {
+                self.status = format!("{}: {error:#}", t(lang, Key::CommonFailed));
+                false
+            }
+        }
+    }
+
+    fn apply_instance_action(&mut self, action: InstanceAction) {
+        let Some(summary) = self
+            .instance_summaries
+            .iter()
+            .find(|summary| match action {
+                InstanceAction::Add(index)
+                | InstanceAction::SetEnabled(index, _)
+                | InstanceAction::Edit(index) => summary.index == index,
+            })
+            .cloned()
+        else {
+            return;
+        };
+        match action {
+            InstanceAction::Add(index) => {
+                let mut candidate = self.materialized_instance_candidate();
+                if !candidate
+                    .emulator
+                    .instances
+                    .iter()
+                    .any(|instance| instance.instance_index == index)
+                {
+                    candidate
+                        .emulator
+                        .instances
+                        .push(config::EmulatorInstanceConfig {
+                            name: summary.name,
+                            instance_index: index,
+                            serial: String::new(),
+                            enabled: true,
+                        });
+                }
+                self.persist_instance_candidate(candidate, Key::InstSaved);
+            }
+            InstanceAction::SetEnabled(index, enabled) => {
+                let mut candidate = self.materialized_instance_candidate();
+                let Some(instance) = candidate
+                    .emulator
+                    .instances
+                    .iter_mut()
+                    .find(|instance| instance.instance_index == index)
+                else {
+                    return;
+                };
+                instance.enabled = enabled;
+                self.persist_instance_candidate(candidate, Key::InstSaved);
+            }
+            InstanceAction::Edit(index) => {
+                let configured_serial = self
+                    .store
+                    .config
+                    .emulator
+                    .configured_instances_all()
+                    .into_iter()
+                    .find(|instance| instance.instance_index == index)
+                    .map(|instance| instance.serial)
+                    .unwrap_or_default();
+                self.instance_edit = Some(InstanceEditDraft {
+                    index,
+                    name: summary.name,
+                    serial: configured_serial,
+                });
+            }
+        }
+    }
+
+    fn save_instance_edit(&mut self, draft: InstanceEditDraft) {
+        let mut candidate = self.materialized_instance_candidate();
+        let Some(instance) = candidate
+            .emulator
+            .instances
+            .iter_mut()
+            .find(|instance| instance.instance_index == draft.index)
+        else {
+            return;
+        };
+        instance.name = draft.name.trim().to_string();
+        instance.serial = draft.serial.trim().to_string();
+        let fallback = draft.clone();
+        if !self.persist_instance_candidate(candidate, Key::InstSaved) {
+            self.instance_edit = Some(fallback);
+        }
+    }
+
+    fn remove_instance(&mut self, index: u32) {
+        let mut candidate = self.materialized_instance_candidate();
+        if candidate.emulator.instances.len() <= 1 {
+            self.status = t(self.lang(), Key::InstRemoveLastBlocked).into();
+            self.confirm_remove_instance = None;
+            return;
+        }
+        candidate
+            .emulator
+            .instances
+            .retain(|instance| instance.instance_index != index);
+        self.confirm_remove_instance = None;
+        self.persist_instance_candidate(candidate, Key::InstRemoved);
+    }
+
+    fn import_selected_instances(&mut self) {
+        let selected = self.instance_import_selection.clone();
+        if selected.is_empty() {
+            self.status = t(self.lang(), Key::InstImportNoneSelected).into();
+            return;
+        }
+        let mut candidate = self.materialized_instance_candidate();
+        for index in selected {
+            if candidate
+                .emulator
+                .instances
+                .iter()
+                .any(|instance| instance.instance_index == index)
+            {
+                continue;
+            }
+            let Some(summary) = self
+                .instance_summaries
+                .iter()
+                .find(|summary| summary.index == index)
+            else {
+                continue;
+            };
+            candidate
+                .emulator
+                .instances
+                .push(config::EmulatorInstanceConfig {
+                    name: summary.name.clone(),
+                    instance_index: index,
+                    serial: String::new(),
+                    enabled: true,
+                });
+        }
+        if self.persist_instance_candidate(candidate, Key::InstImportSaved) {
+            self.instance_import_open = false;
+            self.instance_import_selection.clear();
+        }
     }
 
     fn start_run(&mut self, live: bool) {
@@ -617,6 +894,7 @@ impl GuiApp {
             self.status = format!("{}：{}", label, result.message);
             self.job = None;
             self.refresh_latest_result();
+            self.refresh_instance_latest_results();
             self.refresh_logs();
         }
     }
@@ -693,6 +971,7 @@ impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_job();
         self.poll_setup_validation();
+        self.reconcile_selected_instance();
         let completed_dependency_scan = self
             .dependency_scan
             .as_ref()
@@ -795,6 +1074,8 @@ impl eframe::App for GuiApp {
         self.apk_install_confirmation_window(ctx);
         self.live_confirmation_window(ctx);
         self.migration_confirmation_window(ctx);
+        self.instance_import_window(ctx);
+        self.instance_remove_window(ctx);
     }
 }
 
@@ -822,6 +1103,24 @@ fn table_grid(ui: &mut egui::Ui, id: &str) -> egui::Grid {
         .striped(true)
         .min_row_height(26.0)
         .spacing([18.0, 6.0])
+}
+
+fn responsive_input_width(ui: &egui::Ui, preferred: f32) -> f32 {
+    (ui.available_width() - 150.0).clamp(180.0, preferred)
+}
+
+fn responsive_path_input_width(
+    ui: &egui::Ui,
+    preferred: f32,
+    label: &str,
+    browse_label: &str,
+) -> f32 {
+    let label_width = label.chars().count() as f32 * 9.0;
+    let browse_width =
+        browse_label.chars().count() as f32 * 9.0 + ui.spacing().button_padding.x * 2.0;
+    let reserved_width = label_width + browse_width + ui.spacing().item_spacing.x * 2.0 + 12.0;
+
+    (ui.available_width() - reserved_width).clamp(80.0, preferred)
 }
 
 impl GuiApp {
@@ -874,9 +1173,10 @@ impl GuiApp {
                 }
             }
         };
-        if ui.available_width() >= 880.0 {
+        if ui.available_width() >= 380.0 {
+            let contents_width = (ui.available_width() * 0.22).clamp(132.0, 170.0);
             egui::SidePanel::right(egui::Id::new(("page_contents", tab)))
-                .exact_width(170.0)
+                .exact_width(contents_width)
                 .resizable(false)
                 .show_inside(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1091,14 +1391,17 @@ impl GuiApp {
 
         ui.separator();
         page_section(ui, lang, Key::SetupDepsHeading);
-        ui.horizontal(|ui| {
+        let browse_label = t(lang, Key::SetupBrowse);
+        let ldconsole_input_width =
+            responsive_path_input_width(ui, 430.0, "ldconsole.exe", browse_label);
+        ui.horizontal_wrapped(|ui| {
             ui.label("ldconsole.exe");
             ui.add(
                 egui::TextEdit::singleline(&mut self.setup_ldconsole)
-                    .desired_width(430.0)
+                    .desired_width(ldconsole_input_width)
                     .hint_text(t(lang, Key::SetupHintLdconsole)),
             );
-            if ui.button(t(lang, Key::SetupBrowse)).clicked()
+            if ui.button(browse_label).clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("ldconsole.exe", &["exe"])
                     .pick_file()
@@ -1113,14 +1416,15 @@ impl GuiApp {
                 }
             }
         });
-        ui.horizontal(|ui| {
+        let adb_input_width = responsive_path_input_width(ui, 430.0, "adb.exe", browse_label);
+        ui.horizontal_wrapped(|ui| {
             ui.label("adb.exe");
             ui.add(
                 egui::TextEdit::singleline(&mut self.setup_adb)
-                    .desired_width(430.0)
+                    .desired_width(adb_input_width)
                     .hint_text(t(lang, Key::SetupHintAdb)),
             );
-            if ui.button(t(lang, Key::SetupBrowse)).clicked()
+            if ui.button(browse_label).clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("adb.exe", &["exe"])
                     .pick_file()
@@ -1273,7 +1577,7 @@ impl GuiApp {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.migration_target)
-                    .desired_width(430.0)
+                    .desired_width(responsive_input_width(ui, 430.0))
                     .hint_text(t(lang, Key::SetupMigrationTargetHint)),
             );
             if ui.button(t(lang, Key::SetupChooseDir)).clicked()
@@ -1313,7 +1617,7 @@ impl GuiApp {
                     t(lang, Key::MigrationTarget).replace("{}", &target.display().to_string()),
                 );
                 ui.label(t(lang, Key::MigrationWarning));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(t(lang, Key::MigrationConfirm)).clicked() {
                         action = Some(true);
                     }
@@ -1365,7 +1669,43 @@ impl GuiApp {
         }
         page_section(ui, lang, Key::PageRunControls);
         let options = self.instance_options();
-        ui.checkbox(&mut self.run_all_instances, t(lang, Key::HomeAllInstances));
+        let enabled_count = options.len();
+        if enabled_count == 0 {
+            ui.colored_label(egui::Color32::YELLOW, t(lang, Key::HomeNoEnabledInstances));
+            if ui.button(t(lang, Key::HomeOpenInstances)).clicked() {
+                self.tab = 2;
+            }
+        } else {
+            ui.label(t(lang, Key::HomeEnabledInstances).replace("{}", &enabled_count.to_string()));
+            let discovered_count = self
+                .instance_summaries
+                .iter()
+                .filter(|instance| instance.discovered)
+                .count();
+            if discovered_count > 0 {
+                ui.label(
+                    t(lang, Key::InstCountSummary)
+                        .replacen("{}", &discovered_count.to_string(), 1)
+                        .replacen("{}", &enabled_count.to_string(), 1),
+                );
+            }
+            if self.store.config.emulator.uses_legacy_instance() {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    t(lang, Key::HomeLegacyInstances)
+                        .replace("{}", &self.store.config.emulator.instance_index.to_string()),
+                );
+                if ui.button(t(lang, Key::HomeOpenInstances)).clicked() {
+                    self.tab = 2;
+                }
+            }
+        }
+        ui.add_enabled_ui(enabled_count > 0, |ui| {
+            ui.checkbox(
+                &mut self.run_all_instances,
+                t(lang, Key::HomeAllInstances).replace("{}", &enabled_count.to_string()),
+            );
+        });
         if !options.is_empty() {
             egui::ComboBox::from_label(t(lang, Key::HomeCurrentInstance))
                 .selected_text(
@@ -1381,11 +1721,18 @@ impl GuiApp {
                     }
                 });
         }
+        let run_enabled = enabled_count > 0;
         ui.horizontal_wrapped(|ui| {
             if ui.button(t(lang, Key::HomeButtonDiagnostics)).clicked() {
                 self.tab = 1;
             }
-            if ui.button(t(lang, Key::HomeButtonDryRun)).clicked() {
+            if ui
+                .add_enabled(
+                    run_enabled,
+                    egui::Button::new(t(lang, Key::HomeButtonDryRun)),
+                )
+                .clicked()
+            {
                 if self.setup_required {
                     self.status = t(lang, Key::HomeSetupIncomplete).into();
                     self.tab = SETUP_TAB;
@@ -1393,7 +1740,13 @@ impl GuiApp {
                     self.start_dry_run();
                 }
             }
-            if ui.button(t(lang, Key::HomeButtonPrepareLive)).clicked() {
+            if ui
+                .add_enabled(
+                    run_enabled,
+                    egui::Button::new(t(lang, Key::HomeButtonPrepareLive)),
+                )
+                .clicked()
+            {
                 if self.setup_required {
                     self.status = t(lang, Key::HomeSetupIncompleteLive).into();
                     self.tab = SETUP_TAB;
@@ -1747,22 +2100,53 @@ impl GuiApp {
         let lang = self.lang();
         ui.heading(t(lang, Key::InstHeading));
         ui.label(t(lang, Key::InstIntro));
-        if ui.button(t(lang, Key::InstRefresh)).clicked() {
-            match list_instance_summaries(&self.store) {
-                Ok(instances) => {
+        let has_importable = self.instance_summaries.iter().any(|instance| {
+            instance.discovered && instance.config_state == InstanceConfigState::Unconfigured
+        });
+        let mut refresh = false;
+        ui.horizontal_wrapped(|ui| {
+            refresh = ui.button(t(lang, Key::InstRefresh)).clicked();
+            if ui
+                .add_enabled(
+                    has_importable,
+                    egui::Button::new(t(lang, Key::InstImportOpen)),
+                )
+                .clicked()
+            {
+                self.instance_import_open = true;
+                self.instance_import_selection.clear();
+            }
+        });
+        if refresh {
+            match self.refresh_instance_summaries() {
+                Ok(()) => {
                     self.status = t(lang, Key::StatusInstancesFound)
-                        .replace("{}", &instances.len().to_string());
-                    self.instance_summaries = instances;
+                        .replace("{}", &self.instance_summaries.len().to_string())
                 }
                 Err(error) => self.status = format!("{}: {error:#}", t(lang, Key::CommonFailed)),
             }
         }
         if self.instance_summaries.is_empty()
-            && let Ok(instances) = list_instance_summaries(&self.store)
+            && let Err(error) = self.refresh_instance_summaries()
         {
-            self.instance_summaries = instances;
+            self.status = format!("{}: {error:#}", t(lang, Key::CommonFailed));
+        }
+        let discovered_count = self
+            .instance_summaries
+            .iter()
+            .filter(|instance| instance.discovered)
+            .count();
+        let enabled_count = self.store.config.emulator.effective_instances().len();
+        ui.label(
+            t(lang, Key::InstCountSummary)
+                .replacen("{}", &discovered_count.to_string(), 1)
+                .replacen("{}", &enabled_count.to_string(), 1),
+        );
+        if self.store.config.emulator.uses_legacy_instance() {
+            ui.colored_label(egui::Color32::YELLOW, t(lang, Key::InstLegacyBanner));
         }
         page_section(ui, lang, Key::PageInstanceList);
+        let mut action = None;
         egui::ScrollArea::horizontal().show(ui, |ui| {
             table_grid(ui, "instances").show(ui, |ui| {
                 for heading in [
@@ -1774,19 +2158,31 @@ impl GuiApp {
                     Key::InstColGeometry,
                     Key::InstColProfile,
                     Key::InstColEnabled,
+                    Key::InstColLatestResult,
+                    Key::InstColAction,
                 ] {
                     ui.strong(t(lang, heading));
                 }
                 ui.end_row();
                 for instance in &self.instance_summaries {
                     ui.label(instance.index.to_string());
-                    ui.label(&instance.name);
+                    if instance.legacy_default {
+                        ui.label(format!(
+                            "{}{}",
+                            instance.name,
+                            t(lang, Key::InstLegacySuffix)
+                        ));
+                    } else {
+                        ui.label(&instance.name);
+                    }
                     ui.label(t(
                         lang,
-                        if instance.running {
-                            Key::CommonYes
+                        if !instance.discovered {
+                            Key::InstDeviceNotFound
+                        } else if instance.running {
+                            Key::InstDeviceRunning
                         } else {
-                            Key::CommonNo
+                            Key::InstDeviceStopped
                         },
                     ));
                     ui.monospace(&instance.serial);
@@ -1811,28 +2207,209 @@ impl GuiApp {
                     );
                     ui.label(t(
                         lang,
-                        if instance.enabled {
-                            Key::CommonYes
-                        } else {
-                            Key::CommonNo
+                        match instance.config_state {
+                            InstanceConfigState::Unconfigured => Key::InstConfigUnconfigured,
+                            InstanceConfigState::Disabled => Key::InstConfigDisabled,
+                            InstanceConfigState::Enabled => Key::InstConfigEnabled,
                         },
                     ));
+                    ui.label(if let Some(result) = &instance.latest_result {
+                        ui_text::run_result_label(lang, Some(result))
+                    } else {
+                        t(lang, Key::InstNoResult)
+                    });
+                    ui.horizontal(|ui| match instance.config_state {
+                        InstanceConfigState::Unconfigured => {
+                            if ui.button(t(lang, Key::InstActionAdd)).clicked() {
+                                action = Some(InstanceAction::Add(instance.index));
+                            }
+                        }
+                        InstanceConfigState::Enabled => {
+                            if ui.button(t(lang, Key::InstActionDisable)).clicked() {
+                                action = Some(InstanceAction::SetEnabled(instance.index, false));
+                            }
+                            if ui.button(t(lang, Key::InstActionEdit)).clicked() {
+                                action = Some(InstanceAction::Edit(instance.index));
+                            }
+                        }
+                        InstanceConfigState::Disabled => {
+                            if ui.button(t(lang, Key::InstActionEnable)).clicked() {
+                                action = Some(InstanceAction::SetEnabled(instance.index, true));
+                            }
+                            if ui.button(t(lang, Key::InstActionEdit)).clicked() {
+                                action = Some(InstanceAction::Edit(instance.index));
+                            }
+                        }
+                    });
                     ui.end_row();
                 }
             });
         });
+        if let Some(action) = action {
+            self.apply_instance_action(action);
+        }
+
+        if let Some(mut draft) = self.instance_edit.take() {
+            let mut keep = true;
+            let mut save = false;
+            ui.group(|ui| {
+                ui.label(
+                    egui::RichText::new(
+                        t(lang, Key::InstEditTitle).replace("{}", &draft.index.to_string()),
+                    )
+                    .strong(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t(lang, Key::InstEditName));
+                    ui.text_edit_singleline(&mut draft.name);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t(lang, Key::InstEditSerial));
+                    ui.text_edit_singleline(&mut draft.serial);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(t(lang, Key::InstEditSave)).clicked() {
+                        save = true;
+                    }
+                    if ui.button(t(lang, Key::InstEditCancel)).clicked() {
+                        keep = false;
+                    }
+                    if ui.button(t(lang, Key::InstActionRemove)).clicked() {
+                        self.confirm_remove_instance = Some(draft.index);
+                        keep = false;
+                    }
+                });
+            });
+            if save {
+                self.save_instance_edit(draft);
+            } else if keep {
+                self.instance_edit = Some(draft);
+            }
+        }
         ui.add_space(6.0);
         ui.label(t(lang, Key::TermPortNote));
+    }
+
+    fn instance_import_window(&mut self, ctx: &egui::Context) {
+        if !self.instance_import_open {
+            return;
+        }
+        let lang = self.lang();
+        let candidates: Vec<_> = self
+            .instance_summaries
+            .iter()
+            .filter(|instance| {
+                instance.discovered && instance.config_state == InstanceConfigState::Unconfigured
+            })
+            .cloned()
+            .collect();
+        let mut action = None;
+        egui::Window::new(t(lang, Key::InstImportTitle))
+            .collapsible(false)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.label(t(lang, Key::InstImportHint));
+                if candidates.is_empty() {
+                    ui.label(t(lang, Key::InstImportEmpty));
+                }
+                for instance in &candidates {
+                    let mut checked = self.instance_import_selection.contains(&instance.index);
+                    if ui
+                        .checkbox(
+                            &mut checked,
+                            format!(
+                                "#{} {}  {}",
+                                instance.index,
+                                instance.name,
+                                if instance.running {
+                                    t(lang, Key::InstDeviceRunning)
+                                } else {
+                                    t(lang, Key::InstDeviceStopped)
+                                }
+                            ),
+                        )
+                        .changed()
+                    {
+                        if checked {
+                            if !self.instance_import_selection.contains(&instance.index) {
+                                self.instance_import_selection.push(instance.index);
+                            }
+                        } else {
+                            self.instance_import_selection
+                                .retain(|index| *index != instance.index);
+                        }
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !candidates.is_empty(),
+                            egui::Button::new(t(lang, Key::InstImportConfirm)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(true);
+                    }
+                    if ui.button(t(lang, Key::CommonCancel)).clicked() {
+                        action = Some(false);
+                    }
+                });
+            });
+        match action {
+            Some(true) => self.import_selected_instances(),
+            Some(false) => {
+                self.instance_import_open = false;
+                self.instance_import_selection.clear();
+            }
+            None => {}
+        }
+    }
+
+    fn instance_remove_window(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.confirm_remove_instance else {
+            return;
+        };
+        let lang = self.lang();
+        let mut action = None;
+        egui::Window::new(t(lang, Key::InstActionRemove))
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    t(lang, Key::InstRemoveConfirm).replace("{}", &index.to_string()),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(t(lang, Key::InstActionRemove)).clicked() {
+                        action = Some(true);
+                    }
+                    if ui.button(t(lang, Key::CommonCancel)).clicked() {
+                        action = Some(false);
+                    }
+                });
+            });
+        match action {
+            Some(true) => self.remove_instance(index),
+            Some(false) => self.confirm_remove_instance = None,
+            None => {}
+        }
     }
 
     fn profiles(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang();
         ui.heading(t(lang, Key::ProfilesHeading));
         ui.label(t(lang, Key::ProfilesIntro));
-        ui.label(
-            t(lang, Key::ProfilesCurrent).replace("{}", &self.selected_instance_index.to_string()),
-        );
-        if ui.button(t(lang, Key::ProfilesDetect)).clicked() {
+        let has_enabled = !self.store.config.emulator.effective_instances().is_empty();
+        let current = if has_enabled {
+            self.selected_instance_index.to_string()
+        } else {
+            t(lang, Key::HomeNotSelected).to_string()
+        };
+        ui.label(t(lang, Key::ProfilesCurrent).replace("{}", &current));
+        if ui
+            .add_enabled(has_enabled, egui::Button::new(t(lang, Key::ProfilesDetect)))
+            .clicked()
+        {
             let store = self.store.clone();
             let target = self.instance_target();
             self.start_background_job(t(lang, Key::ProfilesDetectJob), move || {
@@ -1939,15 +2516,16 @@ impl GuiApp {
                     t(lang, Key::LiveDataRoot)
                         .replace("{}", &intent.data_root.display().to_string()),
                 );
-                if !intent.all_instances {
-                    ui.label(
-                        t(lang, Key::LiveInstanceIndex)
-                            .replace("{}", &intent.instance_index.to_string()),
-                    );
+                ui.label(t(lang, Key::LiveTargets));
+                for target in &intent.targets {
+                    ui.monospace(format!(
+                        "#{} {}  {}",
+                        target.index, target.name, target.serial
+                    ));
                 }
                 ui.label(t(lang, Key::LiveWarning));
                 ui.label(t(lang, Key::LiveConfirmNote));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(t(lang, Key::LiveConfirm)).clicked() {
                         action = Some(true);
                     }
@@ -1988,7 +2566,7 @@ impl GuiApp {
                     t(lang, Key::SyncWarning).replace("{}", &id),
                 );
                 ui.label(t(lang, Key::SyncNote));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(t(lang, Key::SyncConfirm)).clicked() {
                         action = Some(true);
                     }
@@ -2301,7 +2879,7 @@ impl GuiApp {
                 ui.set_min_width(1080.0);
                 egui::Grid::new("recent_logs")
                     .striped(true)
-                    .min_col_width(88.0)
+                    .min_col_width(64.0)
                     .show(ui, |ui| {
                         for heading in [
                             Key::LogsColKind,
@@ -2324,11 +2902,14 @@ impl GuiApp {
                             ui.label(ui_text::log_status_label(lang, &entry.status));
                             let response = ui.add_sized(
                                 [430.0, 24.0],
-                                egui::Button::selectable(selected, &entry.summary).truncate(),
+                                egui::Label::new(egui::RichText::new(&entry.summary).monospace())
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
                             );
                             if response.clicked() || response.double_clicked() {
                                 clicked_directory = Some(entry.directory.clone());
                             }
+                            response.on_hover_text(&entry.summary);
                             ui.add_sized(
                                 [420.0, 24.0],
                                 egui::Label::new(entry.directory.display().to_string()).truncate(),
@@ -2439,7 +3020,7 @@ impl GuiApp {
                     t(lang, Key::AppPackage).replace("{}", &self.store.config.app.package_name),
                 );
                 ui.colored_label(egui::Color32::YELLOW, t(lang, Key::ApkWarning));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(t(lang, Key::CommonConfirm)).clicked() {
                         action = Some(true);
                     }
@@ -2544,6 +3125,7 @@ impl GuiApp {
 
     fn config_page(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang();
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui.heading(t(lang, Key::ConfigHeading));
         ui.label(t(lang, Key::ConfigIntro));
         ui.label(t(lang, Key::ConfigPath).replace("{}", &self.store.path.display().to_string()));
@@ -2556,7 +3138,7 @@ impl GuiApp {
     fn render_config_section(&mut self, ui: &mut egui::Ui, lang: Lang, section: usize) {
         match section {
             0 => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(t(lang, Key::ConfigScan)).clicked() {
                         self.start_dependency_scan();
                     }
@@ -2720,12 +3302,13 @@ impl GuiApp {
                         }
                     }
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(t(lang, Key::ConfigAccountLabel));
                     let previous = self.store.config.runtime.auto_login_account.clone();
                     let mut account = previous.clone();
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut account)
+                            .desired_width(responsive_input_width(ui, 260.0))
                             .password(!self.show_auto_login_account)
                             .hint_text(if previous.is_empty() {
                                 t(lang, Key::ConfigAccountUnset)
@@ -2750,7 +3333,7 @@ impl GuiApp {
                         t(lang, Key::ConfigShowPlain),
                     );
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(t(lang, Key::ConfigLoginTimeout));
                     let mut timeout = self.store.config.runtime.auto_login_timeout_seconds;
                     if ui
@@ -2974,6 +3557,7 @@ mod tests {
         let mut config = config::Config::default();
         config.emulator.ldconsole_path = "tools/ldconsole.exe".into();
         config.emulator.adb_path = "tools/adb.exe".into();
+        std::fs::create_dir_all(&root).unwrap();
         ConfigStore {
             root: root.clone(),
             path: root.join("config.toml"),
@@ -2985,7 +3569,10 @@ mod tests {
     }
 
     fn gui_harness(size: egui::Vec2) -> Harness<'static, GuiApp> {
-        let store = configured_store();
+        gui_harness_with_store(configured_store(), size)
+    }
+
+    fn gui_harness_with_store(store: ConfigStore, size: egui::Vec2) -> Harness<'static, GuiApp> {
         Harness::builder()
             .with_size(size)
             .with_max_steps(2)
@@ -2993,6 +3580,269 @@ mod tests {
                 configure_fonts(&cc.egui_ctx);
                 GuiApp::new(store, None)
             })
+    }
+
+    fn instance_summary(
+        index: u32,
+        state: InstanceConfigState,
+        discovered: bool,
+    ) -> crate::InstanceSummary {
+        crate::InstanceSummary {
+            index,
+            name: format!("雷电模拟器-{index}"),
+            running: discovered && index == 0,
+            discovered,
+            serial: format!("127.0.0.1:{}", 5555 + index * 2),
+            ldplayer_reported_port: discovered.then_some(11740 + index as u16),
+            width: discovered.then_some(900),
+            height: discovered.then_some(1600),
+            dpi: discovered.then_some(320),
+            profile_id: discovered.then_some("portrait_900x1600_d320".into()),
+            config_state: state,
+            legacy_default: false,
+            latest_result: None,
+        }
+    }
+
+    #[test]
+    fn instance_page_shows_config_states_and_actions() {
+        let mut harness = gui_harness(egui::vec2(1000.0, 600.0));
+        harness.state_mut().instance_summaries = vec![
+            instance_summary(0, InstanceConfigState::Enabled, true),
+            instance_summary(1, InstanceConfigState::Disabled, true),
+            instance_summary(2, InstanceConfigState::Unconfigured, true),
+        ];
+        harness.get_by_label("模拟器实例").click();
+        harness.run_steps(3);
+        for label in [
+            "已启用",
+            "已停用",
+            "未配置",
+            "加入运行",
+            "启用",
+            "停用",
+            "编辑",
+        ] {
+            assert!(
+                harness.query_all_by_label(label).next().is_some(),
+                "missing instance action/status label: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn instance_page_keeps_the_contents_sidebar_at_common_window_widths() {
+        for width in [700.0, 900.0, 1200.0] {
+            let mut harness = gui_harness(egui::vec2(width, 650.0));
+            harness.get_by_label("模拟器实例").click();
+            harness.run_steps(2);
+            assert!(
+                harness.query_by_label("本页目录").is_some(),
+                "missing contents sidebar at width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_summary_starts_near_the_status_column() {
+        let mut harness = gui_harness(egui::vec2(1000.0, 700.0));
+        harness.state_mut().recent_logs = vec![logger::LogSummary {
+            directory: harness.state().store.root.join("logs/test-run"),
+            kind: "batch".into(),
+            status: "failed".into(),
+            summary: "batch / mode=dry-run instance=0".into(),
+        }];
+        harness.get_by_label("运行日志与结果").click();
+        harness.run_steps(3);
+        let status = harness.get_by_label("失败").rect();
+        let summary = harness
+            .query_all_by_label_contains("batch / mode=dry-run")
+            .next()
+            .unwrap()
+            .rect();
+        assert!(summary.min.x - status.max.x < 120.0);
+    }
+
+    #[test]
+    fn home_explains_no_enabled_instances_and_opens_instance_management() {
+        let mut store = configured_store();
+        store.config.emulator.instances = vec![config::EmulatorInstanceConfig {
+            name: "stopped".into(),
+            instance_index: 1,
+            serial: String::new(),
+            enabled: false,
+        }];
+        let mut harness = gui_harness_with_store(store, egui::vec2(900.0, 650.0));
+        harness.run_steps(2);
+        assert_matching_nodes_fit(&harness, "还没有实例加入运行", 900.0);
+        harness.get_by_label("打开实例管理").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().tab, 2);
+    }
+
+    #[test]
+    fn legacy_config_shows_single_instance_notice() {
+        let mut harness = gui_harness(egui::vec2(900.0, 650.0));
+        harness.run_steps(2);
+        assert_matching_nodes_fit(&harness, "旧版单实例配置", 900.0);
+    }
+
+    #[test]
+    fn adding_an_instance_preserves_the_legacy_default_scope() {
+        let mut harness = gui_harness(egui::vec2(900.0, 650.0));
+        harness
+            .state_mut()
+            .instance_summaries
+            .push(instance_summary(1, InstanceConfigState::Unconfigured, true));
+        harness
+            .state_mut()
+            .apply_instance_action(InstanceAction::Add(1));
+        let instances = &harness.state().store.config.emulator.instances;
+        assert_eq!(instances.len(), 2);
+        assert!(
+            instances
+                .iter()
+                .any(|instance| instance.instance_index == 0)
+        );
+        assert!(
+            instances
+                .iter()
+                .any(|instance| instance.instance_index == 1)
+        );
+        assert!(instances.iter().all(|instance| instance.enabled));
+    }
+
+    #[test]
+    fn batch_import_only_adds_selected_discovered_instances() {
+        let mut harness = gui_harness(egui::vec2(900.0, 650.0));
+        harness.state_mut().instance_summaries = vec![
+            instance_summary(0, InstanceConfigState::Enabled, true),
+            instance_summary(1, InstanceConfigState::Unconfigured, true),
+            instance_summary(2, InstanceConfigState::Unconfigured, true),
+        ];
+        harness.state_mut().instance_import_selection = vec![2];
+        harness.state_mut().import_selected_instances();
+        let instances = &harness.state().store.config.emulator.instances;
+        assert!(
+            instances
+                .iter()
+                .any(|instance| instance.instance_index == 2)
+        );
+        assert!(
+            !instances
+                .iter()
+                .any(|instance| instance.instance_index == 1)
+        );
+    }
+
+    #[test]
+    fn selection_reconciliation_switches_to_an_enabled_instance_or_clears() {
+        let mut harness = gui_harness(egui::vec2(900.0, 650.0));
+        harness.state_mut().store.config.emulator.instances = vec![
+            config::EmulatorInstanceConfig {
+                name: "one".into(),
+                instance_index: 1,
+                serial: String::new(),
+                enabled: false,
+            },
+            config::EmulatorInstanceConfig {
+                name: "two".into(),
+                instance_index: 2,
+                serial: String::new(),
+                enabled: true,
+            },
+        ];
+        harness.state_mut().selected_instance_index = 1;
+        harness.state_mut().reconcile_selected_instance();
+        assert_eq!(harness.state().selected_instance_index, 2);
+
+        harness.state_mut().store.config.emulator.instances[1].enabled = false;
+        harness.state_mut().run_all_instances = true;
+        harness.state_mut().reconcile_selected_instance();
+        assert_eq!(harness.state().selected_instance_index, 0);
+        assert!(!harness.state().run_all_instances);
+    }
+
+    #[test]
+    fn live_intent_snapshots_enabled_targets_and_detects_scope_changes() {
+        let mut harness = gui_harness(egui::vec2(900.0, 650.0));
+        harness.state_mut().store.config.emulator.instances = vec![
+            config::EmulatorInstanceConfig {
+                name: "one".into(),
+                instance_index: 1,
+                serial: String::new(),
+                enabled: true,
+            },
+            config::EmulatorInstanceConfig {
+                name: "two".into(),
+                instance_index: 2,
+                serial: String::new(),
+                enabled: false,
+            },
+            config::EmulatorInstanceConfig {
+                name: "three".into(),
+                instance_index: 3,
+                serial: "127.0.0.1:6001".into(),
+                enabled: true,
+            },
+        ];
+        harness.state_mut().run_all_instances = true;
+        let intent = harness.state().live_intent();
+        assert_eq!(intent.targets.len(), 2);
+        assert_eq!(intent.targets[0].index, 1);
+        assert_eq!(intent.targets[0].serial, "127.0.0.1:5557");
+        assert_eq!(intent.targets[1].serial, "127.0.0.1:6001");
+
+        harness.state_mut().store.config.emulator.instances[2].enabled = false;
+        assert_ne!(intent, harness.state().live_intent());
+
+        harness.state_mut().run_all_instances = false;
+        harness.state_mut().selected_instance_index = 1;
+        let single = harness.state().live_intent();
+        assert_eq!(single.targets.len(), 1);
+        assert_eq!(single.targets[0].index, 1);
+    }
+
+    #[test]
+    fn completed_run_refreshes_instance_table_latest_result() {
+        let mut harness = gui_harness(egui::vec2(900.0, 650.0));
+        harness
+            .state_mut()
+            .instance_summaries
+            .push(instance_summary(1, InstanceConfigState::Enabled, true));
+        let log_dir = harness
+            .state()
+            .store
+            .root
+            .join("logs/2026-11-30_210000_000_1");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(
+            log_dir.join("result.json"),
+            serde_json::json!({
+                "schema_version": 3,
+                "run_id": "run-1",
+                "started_at": "",
+                "mode": "dry-run",
+                "status": "success",
+                "instance_index": 1,
+                "serial": "127.0.0.1:5557",
+                "profile_id": null,
+                "state_history": [],
+                "clicked": false,
+                "success": false,
+                "dry_run_ready": true,
+                "error": null
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        harness.state_mut().refresh_instance_latest_results();
+        let result = harness.state().instance_summaries[0]
+            .latest_result
+            .as_ref()
+            .expect("latest result should be refreshed");
+        assert_eq!(result.status.as_deref(), Some("success"));
     }
 
     fn assert_all_nodes_fit(harness: &Harness<'static, GuiApp>, label: &str, width: f32) {
@@ -3020,8 +3870,10 @@ mod tests {
                 height: Some(1600),
                 dpi: Some(320),
                 profile_id: Some("portrait_900x1600_d320".into()),
-                configured: true,
-                enabled: true,
+                discovered: true,
+                config_state: InstanceConfigState::Enabled,
+                legacy_default: false,
+                latest_result: None,
             });
         harness.get_by_label("模拟器实例").click();
         harness.run_steps(4);
@@ -3033,7 +3885,7 @@ mod tests {
 
     #[test]
     fn preset_table_shows_short_sync_buttons_and_confirms_the_selected_preset() {
-        let mut harness = gui_harness(egui::vec2(800.0, 600.0));
+        let mut harness = gui_harness(egui::vec2(1200.0, 600.0));
         harness.get_by_label("屏幕预设").click();
         harness.run_steps(4);
         let preset = harness.get_by_label("portrait_900x1600_d320").rect();
@@ -3107,11 +3959,15 @@ mod tests {
         assert_all_nodes_fit(&harness, t(Lang::Zh, Key::SafetyTitle), 800.0);
 
         harness
-            .get_by_label(t(Lang::Zh, Key::QuickIssuesTitle))
+            .get_all_by_label(t(Lang::Zh, Key::QuickIssuesTitle))
+            .min_by(|left, right| left.rect().min.x.total_cmp(&right.rect().min.x))
+            .unwrap()
             .click_accesskit();
         harness.run_steps(2);
         harness
-            .get_by_label(t(Lang::Zh, Key::QuickIssuesTitle))
+            .get_all_by_label(t(Lang::Zh, Key::QuickIssuesTitle))
+            .min_by(|left, right| left.rect().min.x.total_cmp(&right.rect().min.x))
+            .unwrap()
             .scroll_to_me();
         harness.run_steps(2);
         assert_matching_nodes_fit(&harness, "设备没连上", 800.0);
@@ -3127,6 +3983,35 @@ mod tests {
             assert_all_nodes_fit(&harness, t(Lang::Zh, heading), 800.0);
         }
         assert_all_nodes_fit(&harness, t(Lang::Zh, Key::ConfigOpenToml), 800.0);
+    }
+
+    #[test]
+    fn setup_and_config_text_inputs_stay_inside_the_content_area() {
+        let mut harness = gui_harness(egui::vec2(740.0, 700.0));
+        harness.get_by_label(t(Lang::Zh, Key::NavSetup)).click();
+        harness.run_steps(3);
+        for label in ["ldconsole.exe", "adb.exe"] {
+            for node in harness.query_all_by_label(label) {
+                assert!(
+                    node.rect().max.x <= 600.0,
+                    "setup control exceeded content area: {label}"
+                );
+            }
+        }
+        harness.get_by_label(t(Lang::Zh, Key::NavConfig)).click();
+        harness.run_steps(3);
+        for label in [
+            t(Lang::Zh, Key::ConfigOpenToml),
+            t(Lang::Zh, Key::ConfigAccountLabel),
+        ] {
+            for node in harness.query_all_by_label(label) {
+                assert!(
+                    node.rect().max.x <= 600.0,
+                    "config control exceeded content area: {label} rect={:?}",
+                    node.rect()
+                );
+            }
+        }
     }
 
     #[test]
