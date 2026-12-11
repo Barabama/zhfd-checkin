@@ -39,6 +39,7 @@ use page::{
     observe_page_route, tag_body_end,
 };
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -391,19 +392,38 @@ pub(crate) fn validate_dependency_selection(
     ))
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstanceConfigState {
+    Unconfigured,
+    Disabled,
+    Enabled,
+}
+
+impl InstanceConfigState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unconfigured => "unconfigured",
+            Self::Disabled => "disabled",
+            Self::Enabled => "enabled",
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct InstanceSummary {
     pub index: u32,
     pub name: String,
     pub running: bool,
+    pub discovered: bool,
     pub serial: String,
     pub ldplayer_reported_port: Option<u16>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub dpi: Option<u32>,
     pub profile_id: Option<String>,
-    pub configured: bool,
-    pub enabled: bool,
+    pub config_state: InstanceConfigState,
+    pub legacy_default: bool,
+    pub latest_result: Option<RunResult>,
 }
 
 pub(crate) fn list_instance_summaries(store: &ConfigStore) -> Result<Vec<InstanceSummary>> {
@@ -411,47 +431,99 @@ pub(crate) fn list_instance_summaries(store: &ConfigStore) -> Result<Vec<Instanc
         &configured_path(store, &store.config.emulator.ldconsole_path),
         &store.root,
     )?;
-    let configured_instances = store.config.emulator.effective_instances();
-    ld.instances()?
-        .into_iter()
-        .map(|instance| -> Result<InstanceSummary> {
-            let configured = configured_instances
-                .iter()
-                .find(|configured| configured.instance_index == instance.index);
-            let serial =
-                match configured
-                    .filter(|configured| !configured.serial.trim().is_empty())
-                    .map(|configured| configured.serial.clone())
-                {
-                    Some(serial) => serial,
-                    None => ldplayer::LdPlayer::tcp_serial_for_index(instance.index).with_context(
-                        || format!("实例 index 超出 TCP ADB 端口范围: {}", instance.index),
-                    )?,
-                };
-            Ok(InstanceSummary {
-                index: instance.index,
-                name: configured
-                    .filter(|item| !item.name.trim().is_empty())
-                    .map(|item| item.name.clone())
-                    .unwrap_or(instance.name),
-                running: instance.running,
-                serial,
-                ldplayer_reported_port: instance.ldplayer_reported_port,
-                width: instance.width,
-                height: instance.height,
-                dpi: instance.dpi,
-                profile_id: instance
-                    .width
-                    .zip(instance.height)
-                    .zip(instance.dpi)
-                    .and_then(|((width, height), dpi)| {
-                        profile::find_profile(width, height, dpi).map(|item| item.id.to_string())
-                    }),
-                configured: configured.is_some(),
-                enabled: configured.is_some_and(|item| item.enabled),
-            })
-        })
-        .collect()
+    let discovered = ld.instances()?;
+    let configured_instances = store.config.emulator.configured_instances_all();
+    let legacy = store.config.emulator.uses_legacy_instance();
+    let latest_results = logger::latest_results_by_instance(&store.root).unwrap_or_default();
+    summarize_instances(&discovered, &configured_instances, legacy, latest_results)
+}
+
+fn summarize_instances(
+    discovered: &[ldplayer::Instance],
+    configured_instances: &[config::EmulatorInstanceConfig],
+    legacy: bool,
+    mut latest_results: HashMap<u32, RunResult>,
+) -> Result<Vec<InstanceSummary>> {
+    let mut summaries = Vec::new();
+
+    for instance in discovered {
+        let configured = configured_instances
+            .iter()
+            .find(|configured| configured.instance_index == instance.index);
+        let serial = configured
+            .filter(|configured| !configured.serial.trim().is_empty())
+            .map(|configured| configured.serial.clone())
+            .or_else(|| ldplayer::LdPlayer::tcp_serial_for_index(instance.index))
+            .with_context(|| format!("实例 index 超出 TCP ADB 端口范围: {}", instance.index))?;
+        summaries.push(InstanceSummary {
+            index: instance.index,
+            name: configured
+                .filter(|item| !item.name.trim().is_empty())
+                .map(|item| item.name.clone())
+                .unwrap_or_else(|| instance.name.clone()),
+            running: instance.running,
+            discovered: true,
+            serial,
+            ldplayer_reported_port: instance.ldplayer_reported_port,
+            width: instance.width,
+            height: instance.height,
+            dpi: instance.dpi,
+            profile_id: instance
+                .width
+                .zip(instance.height)
+                .zip(instance.dpi)
+                .and_then(|((width, height), dpi)| {
+                    profile::find_profile(width, height, dpi).map(|item| item.id.to_string())
+                }),
+            config_state: match configured {
+                None => InstanceConfigState::Unconfigured,
+                Some(configured) if configured.enabled => InstanceConfigState::Enabled,
+                Some(_) => InstanceConfigState::Disabled,
+            },
+            legacy_default: legacy && configured.is_some(),
+            latest_result: latest_results.remove(&instance.index),
+        });
+    }
+
+    for configured in configured_instances {
+        if discovered
+            .iter()
+            .any(|instance| instance.index == configured.instance_index)
+        {
+            continue;
+        }
+        summaries.push(InstanceSummary {
+            index: configured.instance_index,
+            name: if configured.name.trim().is_empty() {
+                format!("实例 {}", configured.instance_index)
+            } else {
+                configured.name.clone()
+            },
+            running: false,
+            discovered: false,
+            serial: if configured.serial.trim().is_empty() {
+                ldplayer::LdPlayer::tcp_serial_for_index(configured.instance_index)
+                    .unwrap_or_default()
+            } else {
+                configured.serial.clone()
+            },
+            ldplayer_reported_port: None,
+            width: None,
+            height: None,
+            dpi: None,
+            profile_id: None,
+            config_state: if configured.enabled {
+                InstanceConfigState::Enabled
+            } else {
+                InstanceConfigState::Disabled
+            },
+            legacy_default: legacy,
+            latest_result: latest_results.remove(&configured.instance_index),
+        });
+    }
+
+    summaries.sort_by_key(|instance| instance.index);
+    Ok(summaries)
 }
 
 fn instance_command(store: &ConfigStore, command: InstanceCommand) -> Result<ExitCode> {
@@ -459,17 +531,19 @@ fn instance_command(store: &ConfigStore, command: InstanceCommand) -> Result<Exi
         InstanceCommand::List => {
             for instance in list_instance_summaries(store)? {
                 println!(
-                    "index={} name={} running={} serial={} ldplayer_reported_port={:?} size={:?}x{:?} dpi={:?} configured={} enabled={}",
+                    "index={} name={} running={} discovered={} serial={} ldplayer_reported_port={:?} size={:?}x{:?} dpi={:?} config_state={} configured={} enabled={}",
                     instance.index,
                     instance.name,
                     instance.running,
+                    instance.discovered,
                     instance.serial,
                     instance.ldplayer_reported_port,
                     instance.width,
                     instance.height,
                     instance.dpi,
-                    instance.configured,
-                    instance.enabled,
+                    instance.config_state.as_str(),
+                    instance.config_state != InstanceConfigState::Unconfigured,
+                    instance.config_state == InstanceConfigState::Enabled,
                 );
             }
         }
@@ -4253,15 +4327,16 @@ fn print_device(serial: &str, info: &adb::DeviceInfo) {
 #[cfg(test)]
 mod tests {
     use super::{
-        GIT_COMMIT, InstanceTargetArgs, PageRoute, PageView, ReadinessBackend, ReadinessGate,
-        RunStatus, SyncLifecycle, TapDevice, TapRequest, VERSION, VisualCandidate, WaitReporter,
-        blocked_instance_result, boot_budget, build_id, build_id_for, build_task_command_line,
-        detect_page_route, empty_listing_blocks_batch, finalize_run, find_checkin_entry_bounds,
-        find_clickable_labeled_bounds, find_labeled_bounds, foreground_check, git_dirty,
-        guarded_tap, instance_appear_budget, instance_summary_entry, location_wait_limit,
-        may_continue_on_checkin_page, new_run_result, propagated_failure, readiness_gate,
-        record_device_setup_failure, resolve_instance_intent, restore_sync_backup, set_run_failure,
-        stage_device, unconfirmed_page_failure, unconfirmed_route_for, visual_candidate,
+        GIT_COMMIT, InstanceConfigState, InstanceTargetArgs, PageRoute, PageView, ReadinessBackend,
+        ReadinessGate, RunStatus, SyncLifecycle, TapDevice, TapRequest, VERSION, VisualCandidate,
+        WaitReporter, blocked_instance_result, boot_budget, build_id, build_id_for,
+        build_task_command_line, detect_page_route, empty_listing_blocks_batch, finalize_run,
+        find_checkin_entry_bounds, find_clickable_labeled_bounds, find_labeled_bounds,
+        foreground_check, git_dirty, guarded_tap, instance_appear_budget, instance_summary_entry,
+        location_wait_limit, may_continue_on_checkin_page, new_run_result, propagated_failure,
+        readiness_gate, record_device_setup_failure, resolve_instance_intent, restore_sync_backup,
+        set_run_failure, stage_device, summarize_instances, unconfirmed_page_failure,
+        unconfirmed_route_for, visual_candidate,
     };
     use crate::{
         config::{Config, EmulatorInstanceConfig},
@@ -4277,6 +4352,7 @@ mod tests {
     use clap::Parser;
     use std::{
         cell::{Cell, RefCell},
+        collections::HashMap,
         fs,
         path::Path,
         time::Duration,
@@ -4555,6 +4631,58 @@ mod tests {
         assert_eq!(entry["blocked_by"], "shared_preflight");
         assert_eq!(entry["error_code"], "shared_preflight_failed");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn instance_summaries_join_discovered_and_configured_instances() {
+        let discovered = vec![
+            ldplayer::Instance {
+                index: 0,
+                name: "LD 0".into(),
+                running: true,
+                ldplayer_reported_port: Some(11740),
+                width: Some(900),
+                height: Some(1600),
+                dpi: Some(320),
+            },
+            ldplayer::Instance {
+                index: 2,
+                name: "LD 2".into(),
+                running: false,
+                ldplayer_reported_port: Some(11744),
+                width: None,
+                height: None,
+                dpi: None,
+            },
+        ];
+        let configured = vec![
+            EmulatorInstanceConfig {
+                name: "启用实例".into(),
+                instance_index: 0,
+                serial: String::new(),
+                enabled: true,
+            },
+            EmulatorInstanceConfig {
+                name: "停用实例".into(),
+                instance_index: 1,
+                serial: "127.0.0.1:5557".into(),
+                enabled: false,
+            },
+        ];
+        let summaries =
+            summarize_instances(&discovered, &configured, false, HashMap::new()).unwrap();
+        assert_eq!(summaries.len(), 3);
+        let zero = summaries.iter().find(|item| item.index == 0).unwrap();
+        assert_eq!(zero.config_state, InstanceConfigState::Enabled);
+        assert_eq!(zero.name, "启用实例");
+        assert!(zero.discovered);
+        let one = summaries.iter().find(|item| item.index == 1).unwrap();
+        assert_eq!(one.config_state, InstanceConfigState::Disabled);
+        assert!(!one.discovered);
+        assert_eq!(one.serial, "127.0.0.1:5557");
+        let two = summaries.iter().find(|item| item.index == 2).unwrap();
+        assert_eq!(two.config_state, InstanceConfigState::Unconfigured);
+        assert!(two.discovered);
     }
 
     #[test]

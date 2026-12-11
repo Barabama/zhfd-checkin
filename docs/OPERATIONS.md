@@ -1,6 +1,6 @@
 # Windows 安装、配置与运维
 
-最后核对：2026-11-23（Asia/Shanghai）
+最后核对：2026-11-30（Asia/Shanghai）
 
 > 第一次使用请先阅读 [QUICK_START.md](./QUICK_START.md)；本文件用于补充路径、实例、CLI、数据目录和长期运维细节。
 
@@ -74,6 +74,8 @@ zhfd-checkin.exe login --instance-index 0     # 只探测登录页，零 tap
 ## 多实例与 TCP serial
 
 CLI 可用 `--instance-index N` 定位实例，`--serial SERIAL` 指定 TCP serial，`--all-instances` 依配置启用项顺序逐一执行。每个实例需独立确认 index/name/serial/Profile/log 路径。LDPlayer `list2` 报告端口单独显示为 `ldplayer_reported_port`，默认 TCP serial 规则是 `127.0.0.1:{5555 + 2*index}`，但显式配置优先。
+
+GUI「模拟器实例」页同时显示 LDPlayer 已发现实例和配置中存在的实例。未配置实例可以“加入运行”，已配置实例可以启用、停用或编辑名称与 ADB 地址；只有已启用实例会出现在运行控制和 `--all-instances` 范围中。旧版单实例配置不会被自动改写，界面会提示当前只使用 `default` 实例。
 
 ## 运行窗口与任务
 
